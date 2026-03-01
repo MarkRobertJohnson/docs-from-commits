@@ -22,7 +22,16 @@ param(
     [string]$JsonMetadataOut,
 
     [Parameter(Mandatory = $false)]
-    [switch]$VerboseMode
+    [switch]$VerboseMode,
+
+    [Parameter(Mandatory = $false)]
+    [bool]$UseCache = $true,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$RefreshCache,
+
+    [Parameter(Mandatory = $false)]
+    [string]$CacheDir = "tools/cache"
 )
 
 Set-StrictMode -Version Latest
@@ -94,6 +103,111 @@ function Resolve-OutputPath {
         return $Path
     }
     return Join-Path (Get-Location).Path $Path
+}
+
+function Get-ShortCommit {
+    param([string]$Sha)
+
+    if ([string]::IsNullOrWhiteSpace($Sha)) {
+        return "unknown"
+    }
+
+    $length = [Math]::Min(7, $Sha.Length)
+    return $Sha.Substring(0, $length)
+}
+
+function Get-CacheData {
+    param(
+        [string]$CachePath,
+        [string]$CacheKey,
+        [string]$RepoRoot
+    )
+
+    if (-not (Test-Path -Path $CachePath)) {
+        return $null
+    }
+
+    try {
+        $raw = Get-Content -Path $CachePath -Raw
+        if ([string]::IsNullOrWhiteSpace($raw)) {
+            return $null
+        }
+
+        $parsed = ConvertFrom-Json -InputObject $raw -AsHashtable
+    }
+    catch {
+        Write-Warning "Cache file is unreadable and will be ignored: $CachePath"
+        return $null
+    }
+
+    if ($null -eq $parsed -or -not $parsed.ContainsKey("snapshots")) {
+        return $null
+    }
+
+    $snapshots = $parsed["snapshots"]
+    if ($null -eq $snapshots) {
+        return $null
+    }
+
+    if (-not $snapshots.ContainsKey($CacheKey)) {
+        return $null
+    }
+
+    $snapshot = $snapshots[$CacheKey]
+    if ($null -eq $snapshot) {
+        return $null
+    }
+
+    $cachedRepoRoot = if ($snapshot.ContainsKey("repoRoot")) { [string]$snapshot["repoRoot"] } else { "" }
+    if (-not [string]::IsNullOrWhiteSpace($cachedRepoRoot) -and $cachedRepoRoot -ne $RepoRoot) {
+        return $null
+    }
+
+    return $snapshot
+}
+
+function Save-CacheData {
+    param(
+        [string]$CachePath,
+        [string]$CacheKey,
+        [hashtable]$Snapshot
+    )
+
+    $cacheDirectory = Split-Path -Path $CachePath -Parent
+    if (-not [string]::IsNullOrWhiteSpace($cacheDirectory)) {
+        Write-VerboseMode -Message ("exec: {0}" -f (Format-CommandForLog -Executable "New-Item" -Arguments @("-Path", $cacheDirectory, "-ItemType", "Directory", "-Force")))
+        New-Item -Path $cacheDirectory -ItemType Directory -Force | Out-Null
+    }
+
+    $store = @{ snapshots = @{} }
+    if (Test-Path -Path $CachePath) {
+        try {
+            $raw = Get-Content -Path $CachePath -Raw
+            if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                $parsed = ConvertFrom-Json -InputObject $raw -AsHashtable
+                if ($null -ne $parsed) {
+                    $store = $parsed
+                }
+            }
+        }
+        catch {
+            Write-Warning "Cache file is unreadable and will be replaced: $CachePath"
+        }
+    }
+
+    if (-not $store.ContainsKey("snapshots") -or $null -eq $store["snapshots"]) {
+        $store["snapshots"] = @{}
+    }
+
+    $store["snapshots"][$CacheKey] = $Snapshot
+
+    $tmpPath = "$CachePath.tmp.$([Guid]::NewGuid().ToString('N'))"
+    $json = $store | ConvertTo-Json -Depth 10
+
+    Write-VerboseMode -Message ("exec: {0}" -f (Format-CommandForLog -Executable "Set-Content" -Arguments @("-Path", $tmpPath, "-Encoding", "utf8")))
+    Set-Content -Path $tmpPath -Value $json -Encoding utf8
+    Write-VerboseMode -Message ("exec: {0}" -f (Format-CommandForLog -Executable "Move-Item" -Arguments @("-Path", $tmpPath, "-Destination", $CachePath, "-Force")))
+    Move-Item -Path $tmpPath -Destination $CachePath -Force
 }
 
 function Truncate-Text {
@@ -239,23 +353,79 @@ if ($insideWorkTree -ne "true") {
 $startSha = Invoke-Git -Arguments @("rev-parse", "--verify", "$StartCommit^{commit}")
 $endSha = Invoke-Git -Arguments @("rev-parse", "--verify", "$EndCommit^{commit}")
 $range = "$startSha..$endSha"
-
-$commitCountRaw = Invoke-Git -Arguments @("rev-list", "--count", $range)
-$commitCount = [int]$commitCountRaw
-if ($commitCount -le 0) {
-    Fail "No commits found in range $range. Ensure StartCommit is older than EndCommit and both are in the same history."
-}
-
 $repoRoot = Invoke-Git -Arguments @("rev-parse", "--show-toplevel")
 $branch = Invoke-Git -Arguments @("rev-parse", "--abbrev-ref", "HEAD")
 $repoName = Split-Path $repoRoot -Leaf
 
-Write-Host "Collecting commit and diff data..."
-$commitLog = Invoke-Git -Arguments @("log", "--reverse", "--date=short", "--pretty=format:%H%x09%ad%x09%an%x09%s", $range)
-$fileStatus = Invoke-Git -Arguments @("diff", "--name-status", $startSha, $endSha) -AllowEmpty
-$shortStat = Invoke-Git -Arguments @("diff", "--shortstat", $startSha, $endSha) -AllowEmpty
-$shortlog = Invoke-Git -Arguments @("shortlog", "-sne", $range) -AllowEmpty
-$numstat = Invoke-Git -Arguments @("diff", "--numstat", $startSha, $endSha) -AllowEmpty
+$cachePath = Resolve-OutputPath -Path (Join-Path $CacheDir "git-snapshots.json")
+$cacheKey = "${branch}:$range"
+$cacheUsed = $false
+$cacheRefreshed = $false
+
+$commitCount = 0
+$commitLog = ""
+$fileStatus = ""
+$shortStat = ""
+$shortlog = ""
+$numstat = ""
+
+if ($UseCache -and -not $RefreshCache) {
+    $cachedData = Get-CacheData -CachePath $cachePath -CacheKey $cacheKey -RepoRoot $repoRoot
+    if ($null -ne $cachedData) {
+        $cacheUsed = $true
+        Write-Host "Using cached git data for $cacheKey"
+
+        $commitCount = [int]$cachedData["commitCount"]
+        $commitLog = [string]$cachedData["commitLog"]
+        $fileStatus = [string]$cachedData["fileStatus"]
+        $shortStat = [string]$cachedData["shortStat"]
+        $shortlog = [string]$cachedData["shortlog"]
+        $numstat = [string]$cachedData["numstat"]
+    }
+}
+
+if (-not $cacheUsed) {
+    if ($RefreshCache) {
+        Write-Host "Refresh cache requested; collecting fresh git data..."
+        $cacheRefreshed = $true
+    }
+    else {
+        Write-Host "No cached git data found for $cacheKey; collecting fresh git data..."
+    }
+
+    Write-Host "Collecting commit and diff data..."
+    $commitCountRaw = Invoke-Git -Arguments @("rev-list", "--count", $range)
+    $commitCount = [int]$commitCountRaw
+    $commitLog = Invoke-Git -Arguments @("log", "--reverse", "--date=short", "--pretty=format:%H%x09%ad%x09%an%x09%s", $range)
+    $fileStatus = Invoke-Git -Arguments @("diff", "--name-status", $startSha, $endSha) -AllowEmpty
+    $shortStat = Invoke-Git -Arguments @("diff", "--shortstat", $startSha, $endSha) -AllowEmpty
+    $shortlog = Invoke-Git -Arguments @("shortlog", "-sne", $range) -AllowEmpty
+    $numstat = Invoke-Git -Arguments @("diff", "--numstat", $startSha, $endSha) -AllowEmpty
+
+    if ($UseCache) {
+        $snapshot = [ordered]@{
+            repoRoot = $repoRoot
+            repository = $repoName
+            branch = $branch
+            startSha = $startSha
+            endSha = $endSha
+            range = $range
+            commitCount = $commitCount
+            commitLog = $commitLog
+            fileStatus = $fileStatus
+            shortStat = $shortStat
+            shortlog = $shortlog
+            numstat = $numstat
+            cachedAt = (Get-Date).ToString("o")
+        }
+
+        Save-CacheData -CachePath $cachePath -CacheKey $cacheKey -Snapshot $snapshot
+    }
+}
+
+if ($commitCount -le 0) {
+    Fail "No commits found in range $range. Ensure StartCommit is older than EndCommit and both are in the same history."
+}
 
 $topFiles = @()
 if (-not [string]::IsNullOrWhiteSpace($numstat)) {
@@ -385,7 +555,9 @@ $detailedBody = Generate-WithRetry -Prompt $detailedPrompt -RequiredHeadings @("
 $customerBody = Generate-WithRetry -Prompt $customerPrompt -RequiredHeadings @("What's New", "Improvements", "Fixes", "Action Needed") -CustomerSafe
 $mergeMessagingBody = Generate-WithRetry -Prompt $mergeMessagingPrompt -RequiredHeadings @("PR Title", "Merge Message", "Merge Detail Description")
 
-$outputRoot = Resolve-OutputPath -Path $OutputDir
+$outputBaseRoot = Resolve-OutputPath -Path $OutputDir
+$rangeFolder = "$(Get-ShortCommit -Sha $startSha)_$(Get-ShortCommit -Sha $endSha)"
+$outputRoot = Join-Path $outputBaseRoot $rangeFolder
 Write-VerboseMode -Message ("exec: {0}" -f (Format-CommandForLog -Executable "New-Item" -Arguments @("-Path", $outputRoot, "-ItemType", "Directory", "-Force")))
 New-Item -Path $outputRoot -ItemType Directory -Force | Out-Null
 
@@ -397,6 +569,8 @@ End ref: $EndCommit
 Branch: $branch
 Generated at: $generatedAt
 Model: $Model
+Cache used: $cacheUsed
+Cache key: $cacheKey
 "@
 
 $prOutput = "# PR Summary`n`n$metaHeader`n$prSummaryBody`n"
@@ -446,7 +620,12 @@ if (-not [string]::IsNullOrWhiteSpace($JsonMetadataOut)) {
         endRef = $EndCommit
         startSha = $startSha
         endSha = $endSha
+        outputSubfolder = $rangeFolder
         commitCount = $commitCount
+        cacheUsed = $cacheUsed
+        cacheRefreshed = $cacheRefreshed
+        cachePath = $cachePath
+        cacheKey = $cacheKey
         outputFiles = [ordered]@{
             prSummary = $prPath
             detailedChanges = $detailedPath
@@ -466,6 +645,7 @@ Write-Host "- $prPath"
 Write-Host "- $detailedPath"
 Write-Host "- $customerPath"
 Write-Host "- $mergeMessagingPath"
+Write-Host "Output folder: $outputRoot"
 if (-not [string]::IsNullOrWhiteSpace($JsonMetadataOut)) {
     Write-Host "- $(Resolve-OutputPath -Path $JsonMetadataOut)"
 }

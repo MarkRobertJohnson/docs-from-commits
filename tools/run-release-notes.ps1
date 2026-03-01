@@ -16,7 +16,16 @@ param(
     [switch]$Preview,
 
     [Parameter(Mandatory = $false)]
-    [switch]$VerboseMode
+    [switch]$VerboseMode,
+
+    [Parameter(Mandatory = $false)]
+    [bool]$UseCache = $true,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$RefreshCache,
+
+    [Parameter(Mandatory = $false)]
+    [string]$CacheDir = "tools/cache"
 )
 
 Set-StrictMode -Version Latest
@@ -113,11 +122,16 @@ $commandArgs = @(
     "-EndCommit", $endCommit,
     "-OutputDir", $OutputDir,
     "-CopilotExecutable", $CopilotExecutable,
-    "-Model", $Model
+    "-Model", $Model,
+    "-UseCache", $UseCache,
+    "-CacheDir", $CacheDir
 )
 
 if (-not [string]::IsNullOrWhiteSpace($JsonMetadataOut)) {
     $commandArgs += @("-JsonMetadataOut", $JsonMetadataOut)
+}
+if ($RefreshCache) {
+    $commandArgs += "-RefreshCache"
 }
 if ($VerboseMode) {
     $commandArgs += "-VerboseMode"
